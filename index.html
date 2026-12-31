@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en-AU"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Forecast Analysis Tool</title>
+<link rel="apple-touch-icon" href="icon-180.png"><meta name="theme-color" content="#1f4e79">
+<style>
+body{font:14px/1.45 system-ui,sans-serif;margin:0;background:#f4f6f9;color:#1d2733}
+header{background:#1f4e79;color:#fff;padding:12px 20px;display:flex;justify-content:space-between;align-items:center}
+main{max-width:1100px;margin:0 auto;padding:16px}
+section{background:#fff;border:1px solid #d8dee8;border-radius:8px;padding:16px;margin-bottom:16px}
+h2{margin:0 0 10px;font-size:16px;color:#1f4e79}h3{font-size:14px;margin:14px 0 6px;color:#1f4e79}
+button{font:inherit;padding:6px 14px;border-radius:5px;border:1px solid #1f4e79;background:#1f4e79;color:#fff;cursor:pointer}
+button.alt{background:#fff;color:#1f4e79}button:disabled{opacity:.45;cursor:default}
+input,textarea{font:inherit;padding:6px;border:1px solid #b9c4d0;border-radius:5px;box-sizing:border-box}
+textarea{width:100%;min-height:90px}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #d8dee8;padding:4px 7px;text-align:left}
+td.n{text-align:right}tr.major{background:#fdebd0}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.tag{padding:1px 8px;border-radius:9px;font-size:12px}.review{background:#fdebd0}.signed{background:#d6ecd9}
+#status{position:sticky;top:0;z-index:2;padding:8px 20px;background:#fff6d6;border-bottom:1px solid #e5d58a}
+#status.err{background:#fbdcd8}
+iframe{width:100%;height:80vh;border:1px solid #b9c4d0}
+[hidden]{display:none!important}
+</style></head><body>
+<header><b>Forecast Analysis Tool</b><button class="alt" id="out" hidden>Sign out</button></header>
+<div id="status" hidden></div>
+<main>
+<section id="login"><h2>Sign in</h2>
+<form id="lf" class="row"><input id="email" type="email" placeholder="Email" autocomplete="username" required><input id="pw" type="password" placeholder="Password" autocomplete="current-password" required><button>Sign in</button></form>
+<p>Use your Browser Tools sign-in.</p></section>
+
+<div id="app" hidden>
+<section id="setup" hidden><h2>First-time set up</h2>
+<p>Choose your setup file (<code>ib_setup.json</code>, in your OneDrive tool folder). It is stored privately with your sign-in, so you only do this once for all devices.</p></section>
+
+<section><h2>Add a forecast</h2>
+<div class="row"><input type="file" id="wb" accept=".xlsx,.xlsm"><label>Plan year <input id="year" type="number" value="2027" style="width:90px"></label></div>
+<textarea id="notes" placeholder="Commentary for the report (optional). Start a heading with ## and a dot point with -"></textarea>
+<div class="row"><button id="make">Create draft for review</button><span>The draft is watermarked and is not used in comparisons until you sign it off.</span></div></section>
+
+<section><h2>Forecasts</h2><table id="list"></table></section>
+
+<section><h2>Backup and set up</h2>
+<div class="row"><button class="alt" id="backup">Back up to OneDrive</button><label>Restore a backup <input type="file" id="restore" accept=".gz,.json"></label></div>
+<div class="row"><label>Setup file (first time, or to update the report) <input type="file" id="sf" accept=".json"></label></div>
+<div id="bmsg"></div></section>
+
+<section id="review" hidden><h2 id="rtitle"></h2>
+<div class="row"><button class="alt" id="dl">Download PDF</button><button class="alt" id="close">Close</button></div>
+<div id="rbody"></div>
+<div id="draftctl">
+<h3>Commentary</h3><textarea id="rnotes"></textarea><div class="row"><button class="alt" id="regen">Update draft with this commentary</button></div>
+<h3>Double check before sign-off</h3>
+<div id="checks"></div>
+<div class="row"><button id="sign" disabled>Sign off</button><button class="alt" id="del">Delete draft</button></div></div>
+<div id="signedctl" class="row"><button class="alt" id="reopen">Reopen for changes</button></div>
+<iframe id="view" title="Report"></iframe></section>
+</div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@4.30.0/lib/msal-browser.min.js"
+        integrity="sha384-RGxxfG5yRS8DLU7ZJ8OoLhbV/BsJFHyPuMVHrTLbpj3t5Z15LnviJmaznKY/a7LZ"
+        crossorigin="anonymous"></script>
+<script>
+const URL_='https://wdbtaxrkuflttpmjsbio.supabase.co', KEY='sb_publishable_KLD_TY9p-UfYlIbC0EP1RQ_1a7c8Gss';
+let PY=null;   // report engine, loaded from your private storage after sign-in
+const BUCKET='ib-forecast-files';
+const db=supabase.createClient(URL_,KEY,{auth:{storageKey:'forecast-sb-auth-v1',detectSessionInUrl:false}});
+const $=id=>document.getElementById(id);
+let user=null, rows=[], open_=null, blobUrl=null, busy=false;
+
+const esc=t=>String(t??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const num=v=>v==null?'-':(Math.round(v)||0).toLocaleString('en-AU');
+function say(t,err){const s=$('status');s.hidden=!t;s.textContent=t||'';s.className=err?'err':''}
+function must(r){if(r.error)throw new Error(r.error.message);return r.data}
+async function run(fn){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.dataset.was=b.disabled,0);document.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{await fn()}catch(e){console.error(e);say(e.message,true)}
+  finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=b.dataset.was==='true');gate()}}
+
+/* report engine: the same Python as the monthly review, run in a background worker */
+const WORKER=`
+const BASE='https://cdn.jsdelivr.net/pyodide/v0.28.3/full/';
+let ready;
+async function boot(files){
+  importScripts(BASE+'pyodide.js');
+  const py=await loadPyodide({indexURL:BASE});
+  await py.loadPackage(['numpy','pandas','matplotlib','pillow','charset-normalizer','micropip']);
+  const mp=py.pyimport('micropip');
+  await mp.install.callKwargs(['https://files.pythonhosted.org/packages/c1/8b/5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/et_xmlfile-2.0.0-py3-none-any.whl',
+   'https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl',
+   'https://files.pythonhosted.org/packages/57/66/e040586fe6f9ae7f3a6986186653791fb865947f0b745290ee4ab026b834/reportlab-4.4.4-py3-none-any.whl',
+   'https://files.pythonhosted.org/packages/07/ed/adae13756d9dabdddee483fc7712905bb5585fbf6e922b1a19aca3a29cd1/pypdf-6.1.1-py3-none-any.whl'],{deps:false});
+  for(const [n,src] of Object.entries(files)) py.FS.writeFile(n,src);
+  py.runPython('import sys; sys.path.insert(0, ".")\\nimport ib_app');
+  return py;
+}
+onmessage=async e=>{const m=e.data;try{
+  postMessage({note:'Loading the report engine (first time takes a minute or two)...'});
+  ready=ready||boot(m.files).catch(x=>{ready=null;throw x});const py=await ready;
+  postMessage({note:'Building the report. This can take a few minutes; keep this tab open.'});
+  py.FS.writeFile(m.name,new Uint8Array(m.book));
+  py.globals.set('args',JSON.stringify({name:m.name,history:m.history,year:m.year,notes:m.notes,draft:m.draft}));
+  const res=py.runPython('import json\\na=json.loads(args)\\njson.dumps(ib_app.build(a["name"],a["history"],a["year"],a["notes"],a["draft"]),default=float)');
+  const pdf=py.FS.readFile('out/report.pdf');py.FS.unlink(m.name);
+  postMessage({ok:JSON.parse(res),pdf},[pdf.buffer]);
+}catch(x){postMessage({error:String(x.message||x).trim().split('\\n').slice(-3).join(' ')})}};`;
+let worker=null;
+function engine(job){
+  if(!PY)return Promise.reject(new Error('Load the setup file first.'));
+  worker=worker||new Worker(URL.createObjectURL(new Blob([WORKER],{type:'text/javascript'})));
+  return new Promise((res,rej)=>{
+    worker.onmessage=e=>{const m=e.data;if(m.note)say(m.note);else if(m.error){rej(new Error(m.error))}else res(m)};
+    worker.onerror=e=>{worker=null;rej(new Error('The report engine could not start: '+e.message))};
+    worker.postMessage({...job,files:PY});
+  });
+}
+
+const signedHistory=year=>rows.filter(r=>r.status==='signed'&&r.year===year).map(r=>r.snapshot);
+async function refresh(){
+  rows=must(await db.from('ib_forecasts').select('*').order('year',{ascending:false}).order('forecast_date',{ascending:false}).order('created_at',{ascending:false}));
+  $('setup').hidden=!!PY&&rows.some(r=>r.fid==='Budget');
+  $('list').innerHTML='<tr><th>Forecast</th><th>Year</th><th>Dated</th><th>Status</th><th>File</th><th></th></tr>'+
+    (rows.map(r=>`<tr><td>${esc(r.fid)}</td><td>${r.year}</td><td>${esc(r.forecast_date)}</td><td><span class="tag ${r.status}">${r.status==='signed'?'Signed off':'For review'}</span></td><td>${esc(r.file_name||'')}</td><td>${r.report_path?`<button class="alt" data-id="${r.id}">Open</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6">None yet.</td></tr>');
+}
+
+async function upload(path,body,type){must(await db.storage.from(BUCKET).upload(path,body,{upsert:true,contentType:type}))}
+async function download(path){return must(await db.storage.from(BUCKET).download(path))}
+
+async function makeDraft(file,year,notes){
+  if(!rows.some(r=>r.fid==='Budget'&&r.status==='signed'&&r.year===year)) say('No Budget for '+year+': the report will have no Budget comparison.');
+  const book=await file.arrayBuffer(), copy=book.slice(0);
+  const {ok,pdf}=await engine({name:file.name,book,history:signedHistory(year),year,notes,draft:true});
+  say('Saving the draft...');
+  const id=crypto.randomUUID(), dir=`${user.id}/${id}`;
+  await upload(dir+'/workbook.xlsx',copy,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  await upload(dir+'/report.pdf',new Blob([pdf],{type:'application/pdf'}),'application/pdf');
+  must(await db.from('ib_forecasts').insert({id,fid:ok.meta.fid,year,forecast_date:ok.meta.forecast_date,file_name:ok.meta.file_name,notes,
+    snapshot:ok.snapshot,summary:ok.summary,workbook_path:dir+'/workbook.xlsx',report_path:dir+'/report.pdf'}));
+  await refresh(); await show(id); say('Draft ready. Check it below, then sign it off.');
+}
+
+/* rebuild an existing row from its stored workbook, against the signed-off history as it is now */
+async function rebuild(r,notes,draft){
+  const book=await (await download(r.workbook_path)).arrayBuffer();
+  return engine({name:r.file_name,book,history:signedHistory(r.year),year:r.year,notes,draft});
+}
+
+async function show(id){
+  const r=rows.find(x=>x.id===id); if(!r)return; open_=r; const s=r.summary||{comparisons:[],issues:[],headline:[]};
+  $('rtitle').textContent=`${r.fid} ${r.year}: ${r.status==='signed'?'signed off':'draft for review'}`;
+  let h='';
+  const signedSame=rows.find(x=>x.status==='signed'&&x.fid===r.fid&&x.year===r.year&&x.id!==r.id);
+  if(signedSame&&r.status==='review') h+=`<p class="tag review">${esc(r.fid)} is already signed off. Open that one and reopen it before signing this draft.</p>`;
+  if(s.headline.length){h+='<h3>Headline</h3><table><tr><th>Measure</th><th>Total</th></tr>'+s.headline.map(x=>`<tr><td>${esc(x[0])}</td><td class="n">${num(x[1])}</td></tr>`).join('')+'</table>'}
+  for(const c of s.comparisons){h+=`<h3>${esc(c.title)}</h3><table><tr><th>Unit</th><th>Measure</th><th>${esc(c.old)}</th><th>${esc(r.fid)}</th><th>Change</th></tr>`+
+    c.rows.map(x=>`<tr class="${x.major?'major':''}"><td>${esc(x.unit)}</td><td>${x.measure==='m'?'metres':'ROM t'}</td><td class="n">${num(x.old)}</td><td class="n">${num(x.new)}</td><td class="n">${num(x.delta)}</td></tr>`).join('')+'</table>'+
+    (c.changes.filter(t=>/move|gap/i.test(t)).map(t=>`<div>${esc(t)}</div>`).join(''))}
+  if(s.issues.length){h+='<h3>Data issues found in the workbook</h3><table><tr><th>Level</th><th>Area</th><th>What the data shows</th></tr>'+s.issues.map(i=>`<tr><td>${esc(i.severity)}</td><td>${esc(i.area)}</td><td>${esc(i.finding)}</td></tr>`).join('')+'</table>'}
+  $('rbody').innerHTML=h;
+  $('draftctl').hidden=r.status!=='review'; $('signedctl').hidden=r.status!=='signed'||!r.workbook_path;
+  $('rnotes').value=r.notes||'';
+  $('checks').innerHTML=['I have read the draft report','The totals and major changes make sense','I have looked at each data issue','Longwall move and panel dates match the schedule']
+    .map(t=>`<label style="display:block"><input type="checkbox"> ${t}</label>`).join('');
+  $('review').hidden=false;
+  if(blobUrl)URL.revokeObjectURL(blobUrl);
+  blobUrl=URL.createObjectURL(await download(r.report_path)); $('view').src=blobUrl; gate();
+  $('review').scrollIntoView({behavior:'smooth'});
+}
+function gate(){const b=[...document.querySelectorAll('#checks input')];$('sign').disabled=!b.length||!b.every(x=>x.checked)}
+$('checks').addEventListener('change',gate);
+
+$('list').addEventListener('click',e=>{const id=e.target.dataset.id;if(id)run(async()=>{say('');await show(id)})});
+$('make').onclick=()=>run(async()=>{const f=$('wb').files[0];if(!f)throw new Error('Choose a forecast workbook first.');
+  await makeDraft(f,+$('year').value,$('notes').value);$('wb').value='';$('notes').value=''});
+$('regen').onclick=()=>run(async()=>{const r=open_,notes=$('rnotes').value;const {ok,pdf}=await rebuild(r,notes,true);
+  await upload(r.report_path,new Blob([pdf],{type:'application/pdf'}),'application/pdf');
+  must(await db.from('ib_forecasts').update({notes,snapshot:ok.snapshot,summary:ok.summary}).eq('id',r.id));
+  await refresh();await show(r.id);say('Draft updated.')});
+$('sign').onclick=()=>run(async()=>{const r=open_;
+  if(rows.some(x=>x.status==='signed'&&x.fid===r.fid&&x.year===r.year))throw new Error(r.fid+' is already signed off. Reopen it first.');
+  if($('rnotes').value!==(r.notes||''))throw new Error('The commentary has changed. Update the draft and check it again before signing off.');
+  await refresh();
+  const {ok,pdf}=await rebuild(r,r.notes||'',false);
+  if(JSON.stringify(ok.summary.comparisons)!==JSON.stringify((r.summary||{}).comparisons)){
+    const d=await rebuild(r,r.notes||'',true);
+    await upload(r.report_path,new Blob([d.pdf],{type:'application/pdf'}),'application/pdf');
+    must(await db.from('ib_forecasts').update({snapshot:d.ok.snapshot,summary:d.ok.summary}).eq('id',r.id));
+    await refresh();await show(r.id);say('Not signed off: the comparison changed since this draft was made. Check the updated draft, then sign off.',true);return}
+  const path=r.report_path.replace('report.pdf','signed.pdf');
+  await upload(path,new Blob([pdf],{type:'application/pdf'}),'application/pdf');
+  must(await db.from('ib_forecasts').update({status:'signed',signed_at:new Date().toISOString(),report_path:path,snapshot:ok.snapshot,summary:ok.summary}).eq('id',r.id));
+  await refresh();await show(r.id);say(r.fid+' signed off.');await autoBackup()});
+$('reopen').onclick=()=>run(async()=>{const r=open_;if(!confirm('Reopen '+r.fid+'? It drops out of comparisons until you sign it off again.'))return;
+  must(await db.from('ib_forecasts').update({status:'review',signed_at:null}).eq('id',r.id));await refresh();
+  const {ok,pdf}=await rebuild(rows.find(x=>x.id===r.id),r.notes||'',true);
+  const path=r.report_path.replace('signed.pdf','report.pdf');
+  await upload(path,new Blob([pdf],{type:'application/pdf'}),'application/pdf');
+  must(await db.from('ib_forecasts').update({report_path:path,snapshot:ok.snapshot,summary:ok.summary}).eq('id',r.id));
+  await refresh();await show(r.id);say('Reopened as a draft.')});
+$('del').onclick=()=>run(async()=>{const r=open_;if(!confirm('Delete this draft of '+r.fid+' and its files? This cannot be undone.'))return;
+  must(await db.from('ib_forecasts').delete().eq('id',r.id));
+  const dir=`${user.id}/${r.id}`;must(await db.storage.from(BUCKET).remove(['workbook.xlsx','report.pdf','signed.pdf'].map(n=>dir+'/'+n)));
+  $('review').hidden=true;await refresh();say('Draft deleted.')});
+$('dl').onclick=()=>{const a=document.createElement('a');a.href=blobUrl;a.download=`Forecast_${open_.year}_${open_.fid}${open_.status==='signed'?'':'_DRAFT'}.pdf`;a.click()};
+$('close').onclick=()=>{$('review').hidden=true};
+/* ---- private report engine and Budget ---- */
+const enginePath=()=>user.id+'/engine.json';
+async function loadEngine(){const r=await db.storage.from(BUCKET).download(enginePath());PY=r.data?JSON.parse(await r.data.text()):null}
+$('sf').onchange=()=>run(async()=>{const o=JSON.parse(await $('sf').files[0].text());
+  if(o.app!=='forecast-analysis-tool'||!o.engine)throw new Error('That is not the setup file.');
+  await upload(enginePath(),new Blob([JSON.stringify(o.engine)],{type:'application/json'}),'application/json');
+  PY=o.engine; if(worker){worker.terminate();worker=null}
+  const b=o.budget;
+  if(b&&!rows.some(r=>r.fid==='Budget'&&r.year===b.year))must(await db.from('ib_forecasts').insert({fid:'Budget',year:b.year,forecast_date:b.date,file_name:b.file,status:'signed',signed_at:new Date().toISOString(),snapshot:b}));
+  $('sf').value='';await refresh();say('Setup loaded.')});
+
+/* ---- OneDrive backup, same Microsoft app as the other Browser Tools ---- */
+const CLIENT_ID='3eeffa6d-8645-4792-b9ea-fddf1ead0ca6', GRAPH='https://graph.microsoft.com/v1.0', SCOPES=['User.Read','Files.ReadWrite'];
+const BACKUP='marc.kirsten/Browser Tools/Forecast Analysis Tool/Backup';
+let ms=null, account=null;
+const redirectUri=()=>location.origin+location.pathname.replace(/index\.html$/,'');
+const note=(t,err)=>{$('bmsg').textContent=t;$('bmsg').style.color=err?'#b0281c':'#555'};
+async function msStart(){
+  if(!window.msal)return;
+  ms=new msal.PublicClientApplication({auth:{clientId:CLIENT_ID,authority:'https://login.microsoftonline.com/consumers',redirectUri:redirectUri(),navigateToLoginRequestUrl:false},cache:{cacheLocation:'localStorage'}});
+  await ms.initialize();
+  try{const r=await ms.handleRedirectPromise();if(r&&r.account){ms.setActiveAccount(r.account);note('Signed in to Microsoft. Press Back up to OneDrive.')}}catch(e){note('Microsoft sign-in failed: '+(e.errorCode||e.message),true)}
+  account=ms.getActiveAccount()||ms.getAllAccounts()[0]||null;
+}
+async function token(){
+  if(!ms)throw new Error('The Microsoft sign-in library did not load.');
+  if(account){try{return (await ms.acquireTokenSilent({scopes:SCOPES,account})).accessToken}catch(e){}}
+  await ms.loginRedirect({scopes:SCOPES,redirectUri:redirectUri()});return new Promise(()=>{});
+}
+const item=p=>GRAPH+'/me/drive/root:/'+p.split('/').map(encodeURIComponent).join('/');
+async function graph(url,opts={}){return fetch(url,{...opts,headers:{...(opts.headers||{}),Authorization:'Bearer '+await token()}})}
+async function put(path,blob){const r=await graph(item(path)+':/content',{method:'PUT',headers:{'Content-Type':blob.type||'application/octet-stream'},body:blob});if(!r.ok)throw new Error('OneDrive: '+r.status+' saving '+path.split('/').pop())}
+const gz=async(blob,how)=>new Response(blob.stream().pipeThrough(how==='in'?new CompressionStream('gzip'):new DecompressionStream('gzip'))).blob();
+const stamp=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`};
+const filePaths=r=>[r.workbook_path,r.report_path].filter(Boolean);
+
+async function backup(){
+  await token(); await refresh(); note('Backing up...');
+  const data={app:'forecast-analysis-tool',version:1,made:new Date().toISOString(),rows,engine:PY};
+  await put(`${BACKUP}/forecast-backup-${stamp()}.json.gz`,await gz(new Blob([JSON.stringify(data)]),'in'));
+  let n=0,missed=0;
+  for(const r of rows)for(const p of filePaths(r)){
+    const dest=`${BACKUP}/Files/${r.id}/${p.split('/').pop()}`;
+    if(p.endsWith('workbook.xlsx')){const have=await graph(item(dest));if(have.ok)continue}   // workbooks never change
+    try{note(`Backing up files... ${++n}`);await put(dest,await download(p))}catch(e){console.error(e);missed++}
+  }
+  note(`Backed up ${rows.length} forecast record(s) to OneDrive.`+(missed?` ${missed} file(s) could not be copied.`:''),!!missed);
+}
+async function autoBackup(){ if(!account)return; try{await backup()}catch(e){note('Signed off, but the OneDrive backup failed: '+e.message,true)} }
+$('backup').onclick=()=>run(async()=>{try{await backup()}catch(e){note('Backup failed: '+e.message,true)}});
+$('restore').onchange=()=>run(async()=>{
+  const f=$('restore').files[0];const d=JSON.parse(await (/\.gz$/i.test(f.name)?await gz(f,'out'):f).text());
+  if(d.app!=='forecast-analysis-tool')throw new Error('That is not a backup from this tool.');
+  const add=d.rows.filter(r=>!rows.some(x=>x.id===r.id));
+  if(!confirm(`Add ${add.length} record(s) missing from the database? Nothing existing is changed.`))return;
+  await token(); let missed=0;
+  for(const r of add){
+    const row={...r};delete row.user_id;
+    for(const k of ['workbook_path','report_path'])if(row[k]){
+      const name=row[k].split('/').pop(), path=`${user.id}/${r.id}/${name}`;
+      const got=await graph(item(`${BACKUP}/Files/${r.id}/${name}`)+':/content');
+      if(got.ok)await upload(path,await got.blob(),name.endsWith('pdf')?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');else missed++;
+      row[k]=path}
+    must(await db.from('ib_forecasts').insert(row));
+  }
+  if(!PY&&d.engine){await upload(enginePath(),new Blob([JSON.stringify(d.engine)],{type:'application/json'}),'application/json');PY=d.engine}
+  $('restore').value='';await refresh();note(`Restored ${add.length} record(s).`+(missed?` ${missed} file(s) were not in the backup.`:''),!!missed)});
+
+async function session(s){user=s?.user||null;$('login').hidden=!!user;$('app').hidden=!user;$('out').hidden=!user;if(user)await run(async()=>{await loadEngine();await refresh();await msStart()})}
+$('lf').onsubmit=e=>{e.preventDefault();run(async()=>{const d=must(await db.auth.signInWithPassword({email:$('email').value,password:$('pw').value}));$('pw').value='';say('');setTimeout(()=>session(d.session),0)})};
+$('out').onclick=async()=>{await db.auth.signOut();location.reload()};
+db.auth.getSession().then(r=>session(r.data.session));
+</script></body></html>
